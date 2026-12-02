@@ -1,7 +1,7 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
-import { Upload, Trash2 } from "lucide-react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { Upload, Trash2, ArrowUp, ArrowDown, ArrowUpDown } from "lucide-react";
 import { formatCurrency, formatDate } from "@/lib/utils";
 import InvoiceReviewModal from "@/components/InvoiceReviewModal";
 
@@ -34,8 +34,62 @@ const STATUS_LABELS: Record<string, { label: string; className: string }> = {
   processed: { label: "Processed", className: "bg-green-100 text-green-700" },
 };
 
+type SortKey = "created_at" | "invoice_date" | "supplier_name" | "invoice_number" | "amount" | "status";
+type SortDir = "asc" | "desc";
+
+const SORT_OPTIONS: { key: SortKey; label: string }[] = [
+  { key: "created_at", label: "Date added" },
+  { key: "invoice_date", label: "Invoice date" },
+  { key: "supplier_name", label: "Supplier" },
+  { key: "invoice_number", label: "Invoice #" },
+  { key: "amount", label: "Amount" },
+  { key: "status", label: "Status" },
+];
+
+const STATUS_ORDER: Record<Invoice["status"], number> = {
+  pending_review: 0,
+  confirmed: 1,
+  processed: 2,
+};
+
+const SORT_STORAGE_KEY = "invoices-sort";
+
+function sortValue(inv: Invoice, key: SortKey): string | number | null {
+  switch (key) {
+    case "amount":
+      return inv.amount == null ? null : Number(inv.amount);
+    case "status":
+      return STATUS_ORDER[inv.status] ?? 0;
+    case "created_at":
+    case "invoice_date": {
+      const v = inv[key];
+      if (!v) return null;
+      const t = new Date(v).getTime();
+      return Number.isNaN(t) ? null : t;
+    }
+    default:
+      return inv[key] || null;
+  }
+}
+
+function compareInvoices(a: Invoice, b: Invoice, key: SortKey, dir: SortDir): number {
+  const va = sortValue(a, key);
+  const vb = sortValue(b, key);
+  // Missing values always go last, regardless of direction
+  if (va == null && vb == null) return 0;
+  if (va == null) return 1;
+  if (vb == null) return -1;
+  const cmp =
+    typeof va === "number" && typeof vb === "number"
+      ? va - vb
+      : String(va).localeCompare(String(vb), undefined, { numeric: true, sensitivity: "base" });
+  return dir === "asc" ? cmp : -cmp;
+}
+
 export default function InvoicesPage() {
   const [invoices, setInvoices] = useState<Invoice[]>([]);
+  const [sortKey, setSortKey] = useState<SortKey>("created_at");
+  const [sortDir, setSortDir] = useState<SortDir>("desc");
   const [dragging, setDragging] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [reviewData, setReviewData] = useState<AnalyzeResult | null>(null);
@@ -47,7 +101,53 @@ export default function InvoicesPage() {
     setInvoices(await res.json());
   }
 
-  useEffect(() => { load(); }, []);
+  // Restore the last-used sort order (saved in this browser only)
+  function restoreSort() {
+    try {
+      const saved = JSON.parse(localStorage.getItem(SORT_STORAGE_KEY) ?? "null");
+      if (saved && SORT_OPTIONS.some((o) => o.key === saved.key)) {
+        setSortKey(saved.key);
+        setSortDir(saved.dir === "asc" ? "asc" : "desc");
+      }
+    } catch {}
+  }
+
+  useEffect(() => { load().finally(restoreSort); }, []);
+
+  function applySort(key: SortKey, dir: SortDir) {
+    setSortKey(key);
+    setSortDir(dir);
+    try {
+      localStorage.setItem(SORT_STORAGE_KEY, JSON.stringify({ key, dir }));
+    } catch {}
+  }
+
+  function onHeaderClick(key: SortKey) {
+    if (key === sortKey) applySort(key, sortDir === "asc" ? "desc" : "asc");
+    else applySort(key, key === "created_at" || key === "invoice_date" || key === "amount" ? "desc" : "asc");
+  }
+
+  const sortedInvoices = useMemo(
+    () => [...invoices].sort((a, b) => compareInvoices(a, b, sortKey, sortDir)),
+    [invoices, sortKey, sortDir]
+  );
+
+  function sortHeader(k: SortKey, label: string) {
+    const active = sortKey === k;
+    const Icon = !active ? ArrowUpDown : sortDir === "asc" ? ArrowUp : ArrowDown;
+    return (
+      <th key={k} className="text-left px-4 py-3 font-medium text-slate-600" aria-sort={active ? (sortDir === "asc" ? "ascending" : "descending") : "none"}>
+        <button
+          type="button"
+          onClick={() => onHeaderClick(k)}
+          className={`inline-flex items-center gap-1 hover:text-slate-900 ${active ? "text-slate-900" : ""}`}
+        >
+          {label}
+          <Icon size={13} className={active ? "text-blue-600" : "text-slate-300"} />
+        </button>
+      </th>
+    );
+  }
 
   function releasePreview() {
     if (previewUrl) {
@@ -123,16 +223,40 @@ export default function InvoicesPage() {
         )}
       </div>
 
+      {/* Sort controls */}
+      <div className="flex items-center justify-end gap-2 text-sm">
+        <label htmlFor="invoice-sort" className="text-slate-500">Sort by</label>
+        <select
+          id="invoice-sort"
+          value={sortKey}
+          onChange={(e) => applySort(e.target.value as SortKey, sortDir)}
+          className="px-3 py-1.5 border border-slate-200 rounded-lg bg-white text-slate-700 focus:outline-none focus:ring-2 focus:ring-blue-500"
+        >
+          {SORT_OPTIONS.map((o) => (
+            <option key={o.key} value={o.key}>{o.label}</option>
+          ))}
+        </select>
+        <button
+          type="button"
+          onClick={() => applySort(sortKey, sortDir === "asc" ? "desc" : "asc")}
+          className="flex items-center gap-1 px-3 py-1.5 border border-slate-200 rounded-lg bg-white text-slate-700 hover:bg-slate-50"
+          title={sortDir === "asc" ? "Ascending" : "Descending"}
+        >
+          {sortDir === "asc" ? <ArrowUp size={14} /> : <ArrowDown size={14} />}
+          {sortDir === "asc" ? "Asc" : "Desc"}
+        </button>
+      </div>
+
       {/* Invoice table */}
       <div className="card p-0 overflow-hidden">
         <table className="w-full text-sm">
           <thead className="bg-slate-50 border-b border-slate-200">
             <tr>
-              <th className="text-left px-4 py-3 font-medium text-slate-600">Supplier</th>
-              <th className="text-left px-4 py-3 font-medium text-slate-600">Invoice #</th>
-              <th className="text-left px-4 py-3 font-medium text-slate-600">Invoice Date</th>
-              <th className="text-left px-4 py-3 font-medium text-slate-600">Amount</th>
-              <th className="text-left px-4 py-3 font-medium text-slate-600">Status</th>
+              {sortHeader("supplier_name", "Supplier")}
+              {sortHeader("invoice_number", "Invoice #")}
+              {sortHeader("invoice_date", "Invoice Date")}
+              {sortHeader("amount", "Amount")}
+              {sortHeader("status", "Status")}
               <th className="px-4 py-3"></th>
             </tr>
           </thead>
@@ -143,7 +267,7 @@ export default function InvoicesPage() {
                   No invoices yet.
                 </td>
               </tr>
-            ) : invoices.map((inv) => {
+            ) : sortedInvoices.map((inv) => {
               const badge = STATUS_LABELS[inv.status] ?? STATUS_LABELS.pending_review;
               return (
                 <tr key={inv.id} className="border-t border-slate-100 hover:bg-slate-50">
